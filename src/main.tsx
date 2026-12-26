@@ -15,11 +15,19 @@ import {
   Upload,
   Wand2
 } from 'lucide-react';
+import {
+  ContinueScene, ExtensionPreview, ReferenceImages, continuationModes, finalFrame, reusableImages,
+  type Asset, type Reference, type SceneJob, type SceneModel, type SceneMode, type SceneOptions
+} from './Scenes';
+import { JobPrompt } from './JobPrompt';
+import { promptLength, type PromptLimit } from '../shared/promptLength.mjs';
+import { seedancePricing } from '../shared/seedancePricing.mjs';
 import './styles.css';
 
 type Tab = 'generate' | 'jobs' | 'gallery' | 'models' | 'settings';
 
-type VideoModel = {
+type VideoModel = SceneModel & {
+  promptLimit?: PromptLimit;
   id: string;
   name?: string;
   description?: string;
@@ -27,7 +35,6 @@ type VideoModel = {
   supported_resolutions?: string[];
   supported_aspect_ratios?: string[];
   supported_durations?: number[];
-  supported_frame_images?: string[];
   generate_audio?: boolean;
   seed?: boolean;
   pricing?: Record<string, unknown>;
@@ -36,15 +43,12 @@ type VideoModel = {
   synced_at?: string;
 };
 
-type Job = {
-  id: string;
+type Job = SceneJob & {
   batchId?: string | null;
   batchIndex?: number | null;
   openrouterJobId?: string;
   status: string;
   mode: string;
-  model: string;
-  prompt: string;
   payload: Record<string, unknown>;
   result?: Record<string, unknown> | null;
   error?: string | null;
@@ -64,14 +68,10 @@ type SettingsState = {
   hasApiKey: boolean;
 };
 
-type UploadedAsset = {
-  id: string;
-  name: string;
-  mime_type: string;
-};
-
 type CostEstimate = {
   cost?: number;
+  minCost?: number;
+  minTokens?: number;
   sku?: string;
   unitPrice?: number;
   multiplier?: number;
@@ -82,6 +82,7 @@ type CostEstimate = {
 
 type BatchCostEstimate = {
   totalCost?: number;
+  minTotalCost?: number;
   totalJobs: number;
   perVideoCost?: number;
   unknownCount: number;
@@ -102,7 +103,9 @@ type BatchCostEstimate = {
 };
 
 type GenerateForm = {
-  mode: 'text' | 'image' | 'start_end';
+  mode: 'text' | 'start_end' | SceneMode;
+  references: Reference[];
+  sourceJobId?: string;
   model: string;
   batchMode: boolean;
   batchModels: string[];
@@ -114,8 +117,8 @@ type GenerateForm = {
   size: string;
   generateAudio: boolean;
   seed: string;
-  firstFrame?: UploadedAsset;
-  lastFrame?: UploadedAsset;
+  firstFrame?: Asset;
+  lastFrame?: Asset;
 };
 
 const api = {
@@ -137,6 +140,7 @@ const api = {
 function createDefaultGenerateForm(defaultModel = ''): GenerateForm {
   return {
     mode: 'text',
+    references: [],
     model: defaultModel,
     batchMode: false,
     batchModels: defaultModel ? [defaultModel] : [],
@@ -152,6 +156,7 @@ function createDefaultGenerateForm(defaultModel = ''): GenerateForm {
 }
 
 function App() {
+  const [continuing, setContinuing] = React.useState<Job | null>(null);
   const [tab, setTab] = React.useState<Tab>('generate');
   const [settings, setSettings] = React.useState<SettingsState | null>(null);
   const [models, setModels] = React.useState<VideoModel[]>([]);
@@ -166,6 +171,7 @@ function App() {
     [models, form.model]
   );
 
+  const continuationModel = continuing && models.find(item => item.id === continuing.model);
   const completedJobs = jobs.filter((job) => job.status === 'completed');
 
   React.useEffect(() => {
@@ -226,7 +232,11 @@ function App() {
     setBusy(true);
     setMessage(form.batchMode ? 'Submitting batch...' : 'Submitting video job...');
     try {
-      const frameImages = buildFrameImages(form);
+      const inputs = {
+        frameImages: buildFrameImages(form),
+        references: form.mode === 'references' ? form.references : [],
+        sourceJobId: form.mode === 'extend' ? form.sourceJobId : undefined
+      };
 
       if (form.batchMode) {
         const selectedModels = form.batchModels.filter(Boolean).slice(0, 3);
@@ -250,7 +260,7 @@ function App() {
             size: form.size,
             generateAudio: form.generateAudio,
             seed: form.seed,
-            frameImages,
+            ...inputs,
             modelSettings: Object.fromEntries(batchEstimate.rows.map((row) => [row.modelId, {
               duration: row.effectiveDuration,
               resolution: row.effectiveResolution,
@@ -279,7 +289,7 @@ function App() {
           size: form.size,
           generateAudio: form.generateAudio,
           seed: form.seed,
-          frameImages
+          ...inputs
         })
       });
       setJobs((current) => [job, ...current]);
@@ -293,18 +303,21 @@ function App() {
     }
   }
 
-  async function uploadFrame(file: File, frame: 'firstFrame' | 'lastFrame') {
-    const dataUrl = await fileToDataUrl(file);
-    const asset = await api.request<UploadedAsset>('/api/assets/upload', {
-      method: 'POST',
-      body: JSON.stringify({
-        kind: frame,
-        name: file.name,
-        mimeType: file.type,
-        dataUrl
-      })
-    });
-    setForm((current) => ({ ...current, [frame]: asset }));
+  async function uploadImages(files: File[], kind: 'firstFrame' | 'lastFrame' | 'reference') {
+    setBusy(true);
+    setMessage('Uploading images…');
+    try {
+      const assets: Asset[] = [];
+      for (const file of files) assets.push(await uploadImage(file, kind));
+      setForm(current => kind === 'reference'
+        ? { ...current, references: [...current.references, ...assets.map(asset => ({ ...asset, role: 'Other' }))] }
+        : { ...current, [kind]: assets[0] });
+      setMessage('');
+    } catch (error) {
+      setMessage(getError(error));
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function pollJob(id: string, announce = true) {
@@ -343,23 +356,33 @@ function App() {
     setMessage('Generate form cleared.');
   }
 
-  async function duplicateJob(job: Job) {
-    setForm({
-      mode: normalizeMode(job.mode),
-      model: job.model,
-      batchMode: false,
-      batchModels: [job.model],
-      videosPerModel: 1,
-      prompt: job.prompt,
-      duration: String(job.payload.duration || ''),
-      resolution: String(job.payload.resolution || ''),
-      aspectRatio: String(job.payload.aspect_ratio || ''),
-      size: String(job.payload.size || ''),
-      generateAudio: Boolean(job.payload.generate_audio),
-      seed: String(job.payload.seed || '')
-    });
+  function duplicateJob(job: Job) {
+    setForm(formFromJob(job));
     setTab('generate');
     setMessage('Loaded previous job settings into Generate.');
+  }
+
+  async function createScene(job: Job, { mode, keepSettings, keepReferences }: SceneOptions) {
+    const settings = keepSettings ? formFromJob(job) : createDefaultGenerateForm(job.model);
+    const next: GenerateForm = {
+      ...settings, mode, firstFrame: undefined, lastFrame: undefined,
+      references: keepReferences ? reusableImages(job) : [],
+      sourceJobId: mode === 'extend' ? job.id : undefined,
+      prompt: ''
+    };
+    if (mode !== 'extend') {
+      const frame = await uploadImage(await finalFrame(job.id), mode === 'image' ? 'firstFrame' : 'reference');
+      if (mode === 'image') next.firstFrame = frame;
+      else {
+        next.references.push({ ...frame, role: 'Continuity' });
+        next.prompt = `Continue from Image ${next.references.length}. `;
+      }
+    }
+    setForm(sanitizeFormForCapabilities(next, models));
+    setTab('generate');
+    setContinuing(null);
+    setMessage('Next scene ready. Describe what happens next and review the settings before generating.');
+    window.scrollTo(0, 0);
   }
 
   function toggleCompare(id: string) {
@@ -417,7 +440,9 @@ function App() {
             onSubmit={submitJob}
             onClear={clearGenerateForm}
             onSyncModels={syncModels}
-            onUploadFrame={uploadFrame}
+            onUploadFrame={(file, frame) => uploadImages([file], frame)}
+            onUploadReferences={files => uploadImages(files, 'reference')}
+            notify={setMessage}
           />
         )}
 
@@ -428,6 +453,8 @@ function App() {
             onPoll={pollJob}
             onPollActive={pollActiveJobs}
             onDownload={downloadJob}
+            models={models}
+            onContinue={setContinuing}
             onDuplicate={duplicateJob}
             onToggleCompare={toggleCompare}
           />
@@ -438,6 +465,8 @@ function App() {
             jobs={completedJobs}
             selectedCompare={selectedCompare}
             onDownload={downloadJob}
+            models={models}
+            onContinue={setContinuing}
             onDuplicate={duplicateJob}
             onToggleCompare={toggleCompare}
           />
@@ -451,12 +480,44 @@ function App() {
           <SettingsView settings={settings} setSettings={setSettings} setMessage={setMessage} />
         )}
 
+        {continuing && continuationModel && (
+          <ContinueScene job={continuing} model={continuationModel}
+            onClose={() => setContinuing(null)} onCreate={options => createScene(continuing, options)} />
+        )}
+
         {selectedCompare.length >= 2 && (
           <CompareTray jobs={jobs.filter((job) => selectedCompare.includes(job.id))} onClose={() => setSelectedCompare([])} />
         )}
       </main>
     </div>
   );
+}
+
+function promptUsage(prompt: string, models: VideoModel[]) {
+  const count = promptLength(prompt);
+  const known = models.flatMap(({ id, promptLimit }) => {
+    if (!promptLimit) return [];
+    const { max, unit } = promptLimit;
+    const used = unit ? promptLength(prompt, unit) : count;
+    return [{ id, max, used, unit, ratio: used / max }];
+  });
+  // Different providers can measure the same prompt in different units.
+  const [strictest] = known.sort((a, b) => b.ratio - a.ratio || a.max - b.max);
+  const format = (value: number) => value.toLocaleString('en-US');
+  if (!strictest) return { text: `${format(count)} characters`, over: false, warning: false };
+  const { id, max, used, unit, ratio } = strictest;
+  const over = used > max;
+  const warning = ratio >= 0.9;
+  const units = unit === 'double-han' ? 'units (Han characters count twice)'
+    : unit === 'utf16' ? 'UTF-16 units' : 'characters';
+  const text = [
+    models.length > 1 && id,
+    known.length < models.length && 'Some limits unknown',
+    used !== count && `${format(count)} characters`,
+    `${format(used)} / ${format(max)} ${units}`,
+    over ? `${format(used - max)} over limit` : warning && `${format(max - used)} remaining`
+  ].filter(Boolean).join(' · ');
+  return { text, over, warning };
 }
 
 function GenerateView({
@@ -468,6 +529,8 @@ function GenerateView({
   onSubmit,
   onClear,
   onSyncModels,
+  onUploadReferences,
+  notify,
   onUploadFrame
 }: {
   form: GenerateForm;
@@ -478,12 +541,25 @@ function GenerateView({
   onSubmit: () => void;
   onClear: () => void;
   onSyncModels: () => void;
+  onUploadReferences: (files: File[]) => void;
+  notify: (message: string) => void;
   onUploadFrame: (file: File, frame: 'firstFrame' | 'lastFrame') => void;
 }) {
   const frameTypes = selectedModel?.supported_frame_images || [];
   const supportsFirst = frameTypes.includes('first_frame');
   const supportsLast = frameTypes.includes('last_frame');
   const selectedBatchModels = form.batchModels.filter(Boolean).slice(0, 3);
+  const isExtension = form.mode === 'extend';
+  const batch = models.filter(model => selectedBatchModels.includes(model.id));
+  const targets = form.batchMode ? batch : selectedModel ? [selectedModel] : [];
+  const usage = promptUsage(form.prompt, targets);
+  const limit = targets.length ? Math.min(...targets.map(model => model.referenceLimit || 0)) : 0;
+  const incompatible = targets.find(model => !modelSupportsMode(model, form.mode));
+  const canReference = !!selectedModel?.referenceLimit && (limit > 0 || form.mode === 'references');
+  const missingMedia = (form.mode === 'image' && !form.firstFrame)
+    || (form.mode === 'start_end' && (!form.firstFrame || !form.lastFrame))
+    || (form.mode === 'references' && !form.references.length);
+  const tooMany = form.mode === 'references' && form.references.length > limit;
   const capabilityModels = selectedModel ? [selectedModel] : [];
   const durations = intersectModelValues(capabilityModels, 'supported_durations').map(String);
   const resolutions = intersectModelValues(capabilityModels, 'supported_resolutions');
@@ -502,25 +578,30 @@ function GenerateView({
           </button>
         </div>
 
-        <div className="mode-tabs">
-          <button className={form.mode === 'text' ? 'active' : ''} onClick={() => setForm((current) => ({ ...current, mode: 'text' }))}>
-            Text
-          </button>
-          <button className={form.mode === 'image' ? 'active' : ''} disabled={!supportsFirst} onClick={() => setForm((current) => ({ ...current, mode: 'image' }))}>
-            Image
-          </button>
-          <button className={form.mode === 'start_end' ? 'active' : ''} disabled={!supportsFirst || !supportsLast} onClick={() => setForm((current) => ({ ...current, mode: 'start_end' }))}>
-            Start + End
-          </button>
-        </div>
-
         <label>
           Model
-          <select value={form.model} onChange={(event) => setForm((current) => ({ ...current, model: event.target.value, batchModels: current.batchModels.length ? current.batchModels : [event.target.value] }))}>
+          <select value={form.model} disabled={busy || isExtension} onChange={event => {
+            const id = event.target.value;
+            const model = models.find(item => item.id === id);
+            const mode = modelSupportsMode(model, form.mode) ? form.mode : 'text';
+            if (mode !== form.mode) notify('This model does not support the selected mode. Switched to Text. Your images are still in the previous mode.');
+            setForm(current => ({ ...current, model: id, mode, batchModels: current.batchMode ? current.batchModels : [id] }));
+          }}>
             <option value="">Select a model</option>
             {models.map((model) => <option key={model.id} value={model.id}>{model.id}</option>)}
           </select>
         </label>
+
+        {isExtension && form.sourceJobId ? (
+          <ExtensionPreview id={form.sourceJobId} />
+        ) : (
+          <div className="mode-tabs" role="group" aria-label="Generation mode">
+            <button aria-pressed={form.mode === 'text'} onClick={() => setForm(current => ({ ...current, mode: 'text' }))}>Text</button>
+            {supportsFirst && <button aria-pressed={form.mode === 'image'} onClick={() => setForm(current => ({ ...current, mode: 'image' }))}>First frame</button>}
+            {supportsFirst && supportsLast && <button aria-pressed={form.mode === 'start_end'} onClick={() => setForm(current => ({ ...current, mode: 'start_end' }))}>Start + End</button>}
+            {canReference && <button aria-pressed={form.mode === 'references'} onClick={() => setForm(current => ({ ...current, mode: 'references' }))}>References</button>}
+          </div>
+        )}
 
         {models.length === 0 && (
           <button className="secondary" onClick={onSyncModels} disabled={busy}>
@@ -529,7 +610,7 @@ function GenerateView({
           </button>
         )}
 
-        <div className="batch-box">
+        {!isExtension && <div className="batch-box">
           <label className="toggle">
             <input
               type="checkbox"
@@ -587,28 +668,50 @@ function GenerateView({
               </div>
             </>
           )}
-        </div>
+        </div>}
+
+        {incompatible && <div className="error">{incompatible.id} cannot use this mode. Change the selection before generating.</div>}
+        {form.mode === 'references' && !!selectedModel?.referenceLimit && (
+          <ReferenceImages images={form.references} limit={limit} disabled={busy}
+            onChange={references => {
+              if (references.length < form.references.length) notify('Image numbers may have changed. Check your prompt before generating.');
+              setForm(current => ({ ...current, references }));
+            }}
+            onUpload={files => {
+              if (files.length + form.references.length > limit) return notify(`Select up to ${limit} reference images for these models.`);
+              onUploadReferences(files);
+            }}
+          />
+        )}
+        {tooMany && !incompatible && <div className="error">Remove images to fit the limit of {limit}.</div>}
 
         <label>
           Prompt
           <textarea
+            aria-describedby="prompt-count"
+            aria-invalid={usage.over}
             rows={8}
             value={form.prompt}
             onChange={(event) => setForm((current) => ({ ...current, prompt: event.target.value }))}
             placeholder="A cinematic shot of a golden retriever running across a beach at sunset."
           />
+          <span id="prompt-count" role="status" className={usage.over ? 'over' : usage.warning ? 'near' : ''}>
+            {usage.text}
+          </span>
         </label>
 
         {(form.mode === 'image' || form.mode === 'start_end') && (
           <div className="frame-grid">
             <FrameUpload
               label="First frame"
+              disabled={busy}
               asset={form.firstFrame}
               onChange={(file) => onUploadFrame(file, 'firstFrame')}
             />
             {form.mode === 'start_end' && (
               <FrameUpload
                 label="Last frame"
+                disabled={busy}
                 asset={form.lastFrame}
                 onChange={(file) => onUploadFrame(file, 'lastFrame')}
               />
@@ -622,8 +725,10 @@ function GenerateView({
         <div className="field-grid">
           <SmartInput label="Duration" value={form.duration} options={durations} onChange={(value) => setForm((current) => ({ ...current, duration: value }))} />
           <SmartInput label="Resolution" value={form.resolution} options={resolutions} onChange={(value) => setForm((current) => ({ ...current, resolution: value, size: sizeMatchesSettings(current.size, current.aspectRatio, value) ? current.size : '' }))} />
-          <SmartInput label="Aspect" value={form.aspectRatio} options={aspects} onChange={(value) => setForm((current) => ({ ...current, aspectRatio: value, size: sizeMatchesSettings(current.size, value, current.resolution) ? current.size : '' }))} />
-          <SmartInput label="Size" value={form.size} options={sizes} onChange={(value) => setForm((current) => ({ ...current, size: value }))} />
+          {!isExtension && (<>
+            <SmartInput label="Aspect" value={form.aspectRatio} options={aspects} onChange={(value) => setForm((current) => ({ ...current, aspectRatio: value, size: sizeMatchesSettings(current.size, value, current.resolution) ? current.size : '' }))} />
+            <SmartInput label="Size" value={form.size} options={sizes} onChange={(value) => setForm((current) => ({ ...current, size: value }))} />
+          </>)}
         </div>
         {form.batchMode && (
           <p className="control-note">Batch estimates show each model's effective settings when a selected value is not supported by every model.</p>
@@ -652,7 +757,8 @@ function GenerateView({
           ? <BatchCostEstimatePanel estimate={batchEstimate} />
           : <CostEstimatePanel estimate={estimate} duration={form.duration} />}
 
-        <button className="primary submit" onClick={onSubmit} disabled={busy || !form.prompt.trim() || (!form.batchMode && !form.model) || (form.batchMode && selectedBatchModels.length === 0)}>
+        {(isExtension || form.mode === 'references') && <p className="note">Input media charges may apply in addition to this estimate.</p>}
+        <button className="primary submit" onClick={onSubmit} disabled={busy || !!incompatible || tooMany || usage.over || missingMedia || !form.prompt.trim() || (!form.batchMode && !form.model) || (form.batchMode && selectedBatchModels.length === 0)}>
           <Wand2 size={18} />
           {form.batchMode ? `Generate ${batchEstimate.totalJobs} Videos` : 'Generate Video'}
         </button>
@@ -667,6 +773,8 @@ function JobsView({
   onPoll,
   onPollActive,
   onDownload,
+  models,
+  onContinue,
   onDuplicate,
   onToggleCompare
 }: {
@@ -675,6 +783,8 @@ function JobsView({
   onPoll: (id: string) => void;
   onPollActive: () => void;
   onDownload: (id: string) => void;
+  models: VideoModel[];
+  onContinue: (job: Job) => void;
   onDuplicate: (job: Job) => void;
   onToggleCompare: (id: string) => void;
 }) {
@@ -694,6 +804,8 @@ function JobsView({
             selected={selectedCompare.includes(job.id)}
             onPoll={onPoll}
             onDownload={onDownload}
+            models={models}
+            onContinue={onContinue}
             onDuplicate={onDuplicate}
             onToggleCompare={onToggleCompare}
           />
@@ -708,12 +820,16 @@ function GalleryView({
   jobs,
   selectedCompare,
   onDownload,
+  models,
+  onContinue,
   onDuplicate,
   onToggleCompare
 }: {
   jobs: Job[];
   selectedCompare: string[];
   onDownload: (id: string) => void;
+  models: VideoModel[];
+  onContinue: (job: Job) => void;
   onDuplicate: (job: Job) => void;
   onToggleCompare: (id: string) => void;
 }) {
@@ -727,6 +843,8 @@ function GalleryView({
           compact
           onPoll={() => undefined}
           onDownload={onDownload}
+          models={models}
+          onContinue={onContinue}
           onDuplicate={onDuplicate}
           onToggleCompare={onToggleCompare}
         />
@@ -747,6 +865,7 @@ function ModelsView({ models, busy, onSyncModels }: { models: VideoModel[]; busy
       const frames = model.supported_frame_images || [];
       return frames.includes('first_frame') && frames.includes('last_frame');
     }
+    if (filter === 'references') return !!model.referenceLimit;
     if (filter === 'audio') return Boolean(model.generate_audio);
     if (filter === 'vertical') return (model.supported_aspect_ratios || []).includes('9:16');
     return true;
@@ -763,6 +882,7 @@ function ModelsView({ models, busy, onSyncModels }: { models: VideoModel[]; busy
           <option value="all">All</option>
           <option value="image">Image-to-video</option>
           <option value="start_end">Start + end</option>
+          <option value="references">Reference images</option>
           <option value="audio">Audio</option>
           <option value="vertical">9:16</option>
         </select>
@@ -896,6 +1016,8 @@ function JobCard({
   compact = false,
   onPoll,
   onDownload,
+  models,
+  onContinue,
   onDuplicate,
   onToggleCompare
 }: {
@@ -904,6 +1026,8 @@ function JobCard({
   compact?: boolean;
   onPoll: (id: string) => void;
   onDownload: (id: string) => void;
+  models: VideoModel[];
+  onContinue: (job: Job) => void;
   onDuplicate: (job: Job) => void;
   onToggleCompare: (id: string) => void;
 }) {
@@ -927,7 +1051,12 @@ function JobCard({
           </div>
           <StatusBadge status={job.status} />
         </div>
-        <p>{job.prompt}</p>
+        <JobPrompt prompt={job.prompt} />
+        {!!job.payload.references?.length && <div className="job-references">
+          {job.payload.references.map((ref, i) => (
+            <span key={ref.id}><img loading="lazy" src={`/api/assets/${ref.id}/content`} alt={ref.name} />{i + 1} · {ref.role}</span>
+          ))}
+        </div>}
         {typeof job.result?.usage === 'object' && job.result?.usage && (
           <div className="metadata-row">
             <span>Actual cost</span>
@@ -955,6 +1084,9 @@ function JobCard({
               Compare
             </button>
           )}
+          {job.status === 'completed' && continuationModes(job, models.find(model => model.id === job.model)).length > 0 && (
+            <button className="secondary" onClick={() => onContinue(job)}><Film size={16} />Continue Scene</button>
+          )}
           <button className="secondary" onClick={() => onDuplicate(job)} title="Duplicate settings">
             <Wand2 size={16} />
             Use
@@ -977,7 +1109,7 @@ function CompareTray({ jobs, onClose }: { jobs: Job[]; onClose: () => void }) {
           <div className="compare-item" key={job.id}>
             {job.contentUrl ? <video src={job.contentUrl} controls /> : <div className="video-placeholder">No local file</div>}
             <strong>{job.model}</strong>
-            <p>{job.prompt}</p>
+            <JobPrompt prompt={job.prompt} />
           </div>
         ))}
       </div>
@@ -985,18 +1117,19 @@ function CompareTray({ jobs, onClose }: { jobs: Job[]; onClose: () => void }) {
   );
 }
 
-function FrameUpload({ label, asset, onChange }: { label: string; asset?: UploadedAsset; onChange: (file: File) => void }) {
+function FrameUpload({ label, disabled, asset, onChange }: { disabled: boolean; label: string; asset?: Asset; onChange: (file: File) => void }) {
   return (
     <label className="frame-upload">
       <input
-        type="file"
+        type="file" disabled={disabled}
         accept="image/png,image/jpeg,image/webp"
         onChange={(event) => {
           const file = event.target.files?.[0];
+          event.target.value = '';
           if (file) void onChange(file);
         }}
       />
-      <Upload size={22} />
+      {asset ? <img src={`/api/assets/${asset.id}/content`} alt={asset.name} /> : <Upload size={22} />}
       <strong>{label}</strong>
       <span>{asset?.name || 'Upload PNG, JPEG, or WebP'}</span>
     </label>
@@ -1010,7 +1143,7 @@ function SmartInput({ label, value, options, onChange }: { label: string; value:
       {options.length > 0 ? (
         <select value={value} onChange={(event) => onChange(event.target.value)}>
           <option value="">Auto</option>
-          {options.map((option) => <option key={option} value={option}>{option}</option>)}
+          {options.map((option) => <option key={option} value={option}>{label === 'Duration' && option === '-1' ? 'Automatic length' : option}</option>)}
         </select>
       ) : (
         <input value={value} onChange={(event) => onChange(event.target.value)} placeholder="Auto" />
@@ -1022,11 +1155,13 @@ function SmartInput({ label, value, options, onChange }: { label: string; value:
 function ModelCapability({ model }: { model?: VideoModel }) {
   if (!model) return <div className="capabilities">Select a model to see capabilities.</div>;
   const chips = [
-    ...(model.supported_durations || []).map((duration) => `${duration}s`),
+    ...(model.supported_durations || []).map((duration) => duration === -1 ? 'Automatic length' : `${duration}s`),
     ...(model.supported_resolutions || []),
     ...(model.supported_sizes || []),
     ...(model.supported_aspect_ratios || []),
     ...(model.supported_frame_images || []),
+    model.referenceLimit ? 'references' : '',
+    model.canExtend ? 'extend' : '',
     model.generate_audio ? 'audio' : '',
     model.seed ? 'seed' : ''
   ].filter(Boolean);
@@ -1039,23 +1174,24 @@ function ModelCapability({ model }: { model?: VideoModel }) {
 }
 
 function CostEstimatePanel({ estimate, duration }: { estimate: CostEstimate; duration: string }) {
+  const tokens = estimate.sku?.startsWith('video_tokens');
   const hasCost = typeof estimate.cost === 'number';
 
   return (
     <div className={`cost-panel ${estimate.confidence}`}>
       <div className="cost-panel-header">
         <span>Estimated Cost</span>
-        <strong>{hasCost ? formatCost(estimate.cost) : 'Unavailable'}</strong>
+        <strong>{hasCost ? formatEstimate(estimate.cost, estimate.minCost) : 'Unavailable'}</strong>
       </div>
       <p>{estimate.reason}</p>
       {hasCost && (
         <div className="cost-details">
           <span>SKU</span>
           <code>{estimate.sku}</code>
-          <span>Unit price</span>
-          <strong>{formatCost(estimate.unitPrice)}</strong>
-          <span>Billable units</span>
-          <strong>{formatNumber(estimate.multiplier)}{estimate.sku?.includes('second') ? ' sec' : ''}</strong>
+          <span>{tokens ? 'Per million tokens' : 'Unit price'}</span>
+          <strong>{formatCost(tokens ? estimate.unitPrice! * 1_000_000 : estimate.unitPrice)}</strong>
+          <span>{tokens ? 'Video tokens' : 'Billable units'}</span>
+          <strong>{estimate.minTokens && `${formatNumber(estimate.minTokens)}–`}{formatNumber(estimate.multiplier)}{estimate.sku?.includes('second') ? ' sec' : ''}</strong>
         </div>
       )}
       {!duration && hasCost && estimate.sku?.includes('second') && (
@@ -1085,7 +1221,7 @@ function BatchCostEstimatePanel({ estimate }: { estimate: BatchCostEstimate }) {
     <div className={`cost-panel ${estimate.unknownCount ? 'medium' : 'high'}`}>
       <div className="cost-panel-header">
         <span>Estimated Batch Cost</span>
-        <strong>{hasTotal ? formatCost(estimate.totalCost) : 'Partial'}</strong>
+        <strong>{hasTotal ? formatEstimate(estimate.totalCost, estimate.minTotalCost) : 'Partial'}</strong>
       </div>
       <p>
         {estimate.totalJobs} job{estimate.totalJobs === 1 ? '' : 's'} across {estimate.rows.length} model{estimate.rows.length === 1 ? '' : 's'}.
@@ -1095,7 +1231,7 @@ function BatchCostEstimatePanel({ estimate }: { estimate: BatchCostEstimate }) {
         {estimate.rows.map((row) => (
           <React.Fragment key={row.modelId}>
             <code>{row.modelId}</code>
-            <span>{row.videos} x {typeof row.estimate.cost === 'number' ? formatCost(row.estimate.cost) : 'unknown'}</span>
+            <span>{row.videos} x {typeof row.estimate.cost === 'number' ? formatEstimate(row.estimate.cost, row.estimate.minCost) : 'unknown'}</span>
             <small>{formatEffectiveSettings(row)}</small>
             <small>{row.estimate.sku || row.estimate.reason}</small>
           </React.Fragment>
@@ -1131,6 +1267,39 @@ function EmptyState({ icon, title, text }: { icon: React.ReactNode; title: strin
   );
 }
 
+function formFromJob(job: Job): GenerateForm {
+  const data = job.payload;
+  function frame(type: string) {
+    const item = data.frameImages?.find(frame => frame.frameType === type);
+    return item && { id: item.assetId, name: item.name };
+  }
+  return {
+    ...createDefaultGenerateForm(job.model),
+    mode: normalizeMode(job.mode),
+    prompt: job.prompt,
+    duration: String(data.duration || ''),
+    resolution: String(data.resolution || ''),
+    aspectRatio: String(data.aspect_ratio || ''),
+    size: String(data.size || ''),
+    generateAudio: Boolean(data.generate_audio),
+    seed: String(data.seed ?? ''),
+    references: data.references || [],
+    firstFrame: frame('first_frame'),
+    lastFrame: frame('last_frame'),
+    sourceJobId: data.sourceJobId
+  };
+}
+
+async function uploadImage(file: File, kind: string): Promise<Asset> {
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) throw new Error('Choose a PNG, JPEG or WebP image.');
+  if (file.size > 18 * 1024 * 1024) throw new Error('Choose an image under 18 MB.');
+  const dataUrl = await fileToDataUrl(file);
+  return api.request<Asset>('/api/assets/upload', {
+    method: 'POST',
+    body: JSON.stringify({ kind, name: file.name, mimeType: file.type, dataUrl })
+  });
+}
+
 function fileToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -1158,6 +1327,7 @@ function getError(error: unknown) {
 }
 
 function normalizeMode(mode: string): GenerateForm['mode'] {
+  if (mode === 'references' || mode === 'extend') return mode;
   if (mode === 'image' || mode === 'image_to_video') return 'image';
   if (mode === 'start_end' || mode === 'start_end_frame') return 'start_end';
   return 'text';
@@ -1165,6 +1335,10 @@ function normalizeMode(mode: string): GenerateForm['mode'] {
 
 function activeStatus(status: string) {
   return ['submitting', 'queued', 'processing', 'pending', 'in_progress'].includes(status);
+}
+
+function formatEstimate(cost: number | undefined, min?: number) {
+  return min === undefined ? formatCost(cost) : `${formatCost(min)}–${formatCost(cost)}`;
 }
 
 function formatCost(cost: number | undefined) {
@@ -1184,7 +1358,7 @@ function clampNumber(value: number, min: number, max: number) {
 
 function formatEffectiveSettings(row: BatchCostEstimate['rows'][number]) {
   const parts = [
-    settingLabel('duration', row.effectiveDuration ? `${row.effectiveDuration}s` : '', row.durationAdjusted),
+    settingLabel('duration', row.effectiveDuration === '-1' ? 'Auto' : row.effectiveDuration ? `${row.effectiveDuration}s` : '', row.durationAdjusted),
     settingLabel('resolution', row.effectiveResolution, row.resolutionAdjusted),
     settingLabel('aspect', row.effectiveAspectRatio, row.aspectRatioAdjusted),
     settingLabel('size', row.effectiveSize, row.sizeAdjusted)
@@ -1199,6 +1373,8 @@ function settingLabel(label: string, value: string, adjusted: boolean) {
 
 function modelSupportsMode(model: VideoModel | undefined, mode: GenerateForm['mode']) {
   if (!model) return false;
+  if (mode === 'references') return !!model.referenceLimit;
+  if (mode === 'extend') return !!model.canExtend;
   if (mode === 'text') return true;
   const frames = model.supported_frame_images || [];
   if (mode === 'image') return frames.includes('first_frame');
@@ -1300,6 +1476,9 @@ function estimateBatchCost(models: VideoModel[], form: GenerateForm, selectedMod
 
   return {
     totalCost,
+    minTotalCost: totalCost !== undefined && rows.some(row => row.estimate.minCost !== undefined)
+      ? rows.reduce((sum, row) => sum + (row.estimate.minCost ?? row.estimate.cost!) * row.videos, 0)
+      : undefined,
     totalJobs: rows.length * videos,
     perVideoCost: knownRows.length === rows.length && rows.length > 0 ? totalCost! / (rows.length * videos) : undefined,
     unknownCount: rows.length - knownRows.length,
@@ -1410,6 +1589,20 @@ function estimateVideoCost(model: VideoModel | undefined, form: GenerateForm): C
   const selectedResolution = form.resolution.toLowerCase();
   const selectedSize = form.size.toLowerCase();
   const numericPricing = pricing.map(([sku, value]) => [sku, Number(value)] as [string, number]);
+  if (model.id.startsWith('bytedance/seedance-') && pricing.some(([sku]) => sku.startsWith('video_tokens'))) {
+    const estimate = seedancePricing({
+      supported_resolutions: model.supported_resolutions ?? [],
+      supported_sizes: model.supported_sizes ?? [],
+      supported_durations: model.supported_durations ?? []
+    }, {
+      ...form,
+      // Empty controls use the catalog defaults in server/modelSettings.js.
+      duration: form.duration || String(model.supported_durations?.[0] ?? ''),
+      resolution: form.resolution || model.supported_resolutions?.[0] || '',
+      aspectRatio: form.aspectRatio || model.supported_aspect_ratios?.[0] || ''
+    }, Object.fromEntries(numericPricing));
+    return { ...estimate, confidence: estimate.cost === undefined ? 'unknown' : 'medium', pricingEntries: pricing };
+  }
   const sortedPricing = [...numericPricing].sort((a, b) => specificityScore(b[0], form, selectedResolution, selectedSize) - specificityScore(a[0], form, selectedResolution, selectedSize));
   const match = sortedPricing.find(([sku]) => isSupportedPricingSku(sku));
 
@@ -1515,7 +1708,7 @@ function titleForTab(tab: Tab) {
 
 function subtitleForTab(tab: Tab) {
   return {
-    generate: 'Prompt, upload frames, and submit OpenRouter video jobs.',
+    generate: 'Create videos from prompts, frames or reference images.',
     jobs: 'Track async jobs, poll status, save outputs, and reuse settings.',
     gallery: 'Preview local outputs and compare completed generations.',
     models: 'Browse current OpenRouter video model capabilities.',

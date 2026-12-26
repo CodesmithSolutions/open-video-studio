@@ -19,6 +19,7 @@ const {
   nowIso
 } = require('./db');
 const openrouter = require('./openrouterClient');
+const { prepareJob, sceneCapabilities, extensionSource } = require('./videoPayload');
 
 const app = express();
 const port = Number(process.env.PORT || 4317);
@@ -59,6 +60,7 @@ function toClientJob(job) {
     generationId: job.generation_id,
     status: job.status,
     mode: job.mode,
+    extensionAvailable: Boolean(extensionSource(job, job.model)),
     model: job.model,
     prompt: job.prompt,
     payload: job.payload,
@@ -81,172 +83,29 @@ function toClientSettings(settings) {
   };
 }
 
-function buildPayload(body) {
-  const seed = body.seed === '' || body.seed == null ? undefined : Number(body.seed);
-  const payload = {
-    model: body.model,
-    prompt: body.prompt,
-    duration: body.duration ? Number(body.duration) : undefined,
-    resolution: body.resolution || undefined,
-    aspect_ratio: body.aspectRatio || body.aspect_ratio || undefined,
-    size: body.size || undefined,
-    generate_audio: typeof body.generateAudio === 'boolean'
-      ? body.generateAudio
-      : typeof body.generate_audio === 'boolean'
-        ? body.generate_audio
-        : undefined,
-    seed: Number.isFinite(seed) ? seed : undefined,
-    provider: body.provider || undefined
-  };
-
-  Object.keys(payload).forEach((key) => {
-    if (payload[key] === undefined || payload[key] === '') delete payload[key];
-  });
-
-  if (Array.isArray(body.frame_images) && body.frame_images.length > 0) {
-    payload.frame_images = body.frame_images;
-  } else if (Array.isArray(body.frameImages) && body.frameImages.length > 0) {
-    payload.frame_images = body.frameImages.map((frame) => {
-      const asset = getAsset(frame.assetId);
-      if (!asset) throw Object.assign(new Error(`Missing asset ${frame.assetId}`), { status: 400 });
-      return {
-        type: 'image_url',
-        frame_type: frame.frameType,
-        image_url: { url: asset.data_url }
-      };
-    });
-  }
-
-  return payload;
+function clientModels() {
+  return listModels().map(model => ({ ...model, ...sceneCapabilities(model) }));
 }
 
-function sanitizeBodyForModel(body) {
-  const model = listModels().find((item) => item.id === body.model);
-  if (!model) return body;
-
-  const mode = body.mode;
-  const frames = model.supported_frame_images || [];
-  if ((mode === 'image' || mode === 'start_end') && !frames.includes('first_frame')) {
-    throw Object.assign(new Error(`${model.id} does not support first-frame image generation.`), { status: 400 });
-  }
-  if (mode === 'start_end' && !frames.includes('last_frame')) {
-    throw Object.assign(new Error(`${model.id} does not support last-frame image generation.`), { status: 400 });
-  }
-
-  const next = { ...body };
-  next.duration = getEffectiveModelValue(model.supported_durations, next.duration);
-  next.resolution = getEffectiveModelValue(model.supported_resolutions, next.resolution);
-  next.aspectRatio = getEffectiveModelValue(model.supported_aspect_ratios, next.aspectRatio || next.aspect_ratio);
-  next.size = getEffectiveSize(model.supported_sizes, next.size, next.aspectRatio, next.resolution);
-
-  if (!model.generate_audio) {
-    next.generateAudio = false;
-    next.generate_audio = false;
-  }
-
-  if (!model.seed) {
-    delete next.seed;
-  }
-
-  return next;
+function prepare(body) {
+  const model = listModels().find(item => item.id === body.model);
+  return { mode: body.mode, ...prepareJob(body, model, { getAsset, getJob }) };
 }
 
-function getEffectiveModelValue(supportedValues = [], requestedValue) {
-  const supported = supportedValues.map(String);
-  if (supported.length === 0) return requestedValue || undefined;
-  if (!requestedValue) return supported[0];
-  const requested = String(requestedValue);
-  const exact = supported.find((value) => value.toLowerCase() === requested.toLowerCase());
-  if (exact) return exact;
-
-  const requestedNumber = Number.parseFloat(requested);
-  if (Number.isFinite(requestedNumber)) {
-    return supported.reduce((best, current) => {
-      return Math.abs(Number.parseFloat(current) - requestedNumber) < Math.abs(Number.parseFloat(best) - requestedNumber)
-        ? current
-        : best;
-    }, supported[0]);
-  }
-
-  return supported[0];
-}
-
-function getEffectiveSize(supportedSizes = [], requestedSize, aspectRatio, resolution) {
-  const supported = supportedSizes.map(String).filter((size) => sizeMatchesSettings(size, aspectRatio, resolution));
-  if (!requestedSize) return undefined;
-
-  const requested = String(requestedSize);
-  const exact = supported.find((size) => size.toLowerCase() === requested.toLowerCase());
-  if (exact) return exact;
-
-  if (supported.length === 0) {
-    return sizeMatchesSettings(requested, aspectRatio, resolution) ? requested : undefined;
-  }
-
-  const requestedPixels = sizePixels(requested);
-  return supported.reduce((best, current) => {
-    return Math.abs(sizePixels(current) - requestedPixels) < Math.abs(sizePixels(best) - requestedPixels) ? current : best;
-  }, supported[0]);
-}
-
-function sizeMatchesSettings(size, aspectRatio, resolution) {
-  return sizeMatchesAspect(size, aspectRatio) && sizeMatchesResolution(size, resolution);
-}
-
-function sizeMatchesAspect(size, aspectRatio) {
-  if (!size || !aspectRatio) return true;
-  const parsedSize = parseSize(size);
-  const parsedAspect = parseAspectRatio(aspectRatio);
-  if (!parsedSize || !parsedAspect) return true;
-  return parsedSize.width * parsedAspect.height === parsedSize.height * parsedAspect.width;
-}
-
-function sizeMatchesResolution(size, resolution) {
-  if (!size || !resolution) return true;
-  const parsedSize = parseSize(size);
-  const pixels = parseResolutionPixels(resolution);
-  if (!parsedSize || !pixels) return true;
-  return Math.min(parsedSize.width, parsedSize.height) === pixels;
-}
-
-function parseSize(size) {
-  const match = String(size).toLowerCase().match(/^(\d+)x(\d+)$/);
-  return match ? { width: Number(match[1]), height: Number(match[2]) } : null;
-}
-
-function parseAspectRatio(aspectRatio) {
-  const match = String(aspectRatio).match(/^(\d+):(\d+)$/);
-  return match ? { width: Number(match[1]), height: Number(match[2]) } : null;
-}
-
-function parseResolutionPixels(resolution) {
-  const normalized = String(resolution).toLowerCase();
-  if (normalized === '4k') return 2160;
-  const match = normalized.match(/^(\d+)p$/);
-  return match ? Number(match[1]) : null;
-}
-
-function sizePixels(size) {
-  const parsed = parseSize(size);
-  return parsed ? parsed.width * parsed.height : 0;
-}
-
-async function submitJob(body, metadata = {}) {
+async function submitJob({ mode, payload, request }, metadata = {}) {
   const apiKey = requireApiKey();
-  const sanitizedBody = sanitizeBodyForModel(body);
-  const payload = buildPayload(sanitizedBody);
   const localJob = createJob({
     batchId: metadata.batchId || null,
     batchIndex: metadata.batchIndex ?? null,
     status: 'submitting',
-    mode: sanitizedBody.mode,
-    model: sanitizedBody.model,
-    prompt: sanitizedBody.prompt,
+    mode,
+    model: payload.model,
+    prompt: payload.prompt,
     payload
   });
 
   try {
-    const response = await openrouter.createVideoJob(apiKey, payload);
+    const response = await openrouter.createVideoJob(apiKey, request);
     return updateJob(localJob.id, {
       openrouter_job_id: response.id,
       generation_id: response.generation_id || null,
@@ -300,7 +159,7 @@ app.post('/api/settings/test', async (req, res, next) => {
 });
 
 app.get('/api/models/video', (req, res) => {
-  res.json({ data: listModels() });
+  res.json({ data: clientModels() });
 });
 
 app.post('/api/models/sync', async (req, res, next) => {
@@ -308,7 +167,7 @@ app.post('/api/models/sync', async (req, res, next) => {
     const apiKey = requireApiKey();
     const result = await openrouter.listVideoModels(apiKey);
     saveModels(result.data || []);
-    res.json({ data: listModels() });
+    res.json({ data: clientModels() });
   } catch (error) {
     next(error);
   }
@@ -319,7 +178,12 @@ app.post('/api/assets/upload', (req, res) => {
   if (!name || !mimeType || !dataUrl) {
     return res.status(400).json({ error: 'name, mimeType, and dataUrl are required.' });
   }
-  res.status(201).json(saveAsset({ kind, name, mimeType, dataUrl }));
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(mimeType) ||
+      typeof dataUrl !== 'string' || !dataUrl.startsWith(`data:${mimeType};base64,`)) {
+    return res.status(400).json({ error: 'Choose a PNG, JPEG or WebP image.' });
+  }
+  const asset = saveAsset({ kind, name, mimeType, dataUrl });
+  res.status(201).json({ id: asset.id, name: asset.name, mime_type: asset.mime_type });
 });
 
 app.get('/api/assets/:id/content', (req, res) => {
@@ -334,7 +198,7 @@ app.post('/api/jobs', async (req, res, next) => {
     for (const key of required) {
       if (!req.body[key]) return res.status(400).json({ error: `${key} is required.` });
     }
-    const job = await submitJob(req.body);
+    const job = await submitJob(prepare(req.body));
     res.status(201).json(toClientJob(job));
   } catch (error) {
     next(error);
@@ -354,6 +218,11 @@ app.post('/api/batches', async (req, res, next) => {
       return res.status(400).json({ error: 'videosPerModel must be 1, 2, or 3.' });
     }
 
+    // Check every model before submitting the first billable request.
+    if (req.body.mode === 'extend') return res.status(400).json({ error: 'Extend one video at a time.' });
+    const prepared = models.map(model => prepare({
+      ...req.body, ...req.body.modelSettings?.[model], model, mode: req.body.mode, references: req.body.references
+    }));
     const batch = createBatch({
       prompt: req.body.prompt,
       estimatedCost: typeof req.body.estimatedCost === 'number' ? req.body.estimatedCost : null,
@@ -372,11 +241,10 @@ app.post('/api/batches', async (req, res, next) => {
 
     const jobs = [];
     let batchIndex = 0;
-    for (const model of models) {
+    for (const item of prepared) {
       for (let copy = 0; copy < videosPerModel; copy += 1) {
         batchIndex += 1;
-        const modelSettings = req.body.modelSettings?.[model] || {};
-        const job = await submitJob({ ...req.body, ...modelSettings, model }, { batchId: batch.id, batchIndex });
+        const job = await submitJob(item, { batchId: batch.id, batchIndex });
         jobs.push(job);
       }
     }
@@ -477,7 +345,8 @@ app.get('/api/jobs/:id/preview', async (req, res, next) => {
     }
 
     const unsignedUrl = job.result?.unsigned_urls?.[0];
-    if (unsignedUrl) {
+    // Canvas capture needs same-origin video bytes even for unsaved clips.
+    if (unsignedUrl && req.query.capture !== '1') {
       return res.redirect(unsignedUrl);
     }
 
@@ -496,12 +365,12 @@ app.post('/api/jobs/:id/retry', async (req, res, next) => {
   try {
     const job = getJob(req.params.id);
     if (!job) return res.status(404).end();
-    const retry = await submitJob({
+    const retry = await submitJob(prepare({
       ...job.payload,
       mode: job.mode,
       model: job.model,
       prompt: job.prompt
-    });
+    }));
     res.status(201).json(toClientJob(retry));
   } catch (error) {
     next(error);

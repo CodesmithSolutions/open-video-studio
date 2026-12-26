@@ -897,7 +897,15 @@ function ModelsView({ models, busy, onSyncModels }: { models: VideoModel[]; busy
           <article className="model-card" key={model.id}>
             <h2>{model.name || model.id}</h2>
             <code>{model.id}</code>
-            <ModelCapability model={model} />
+            <ModelCapability model={model} catalog />
+            {!!model.supported_sizes?.length && (
+              <details className="model-sizes">
+                <summary>Frame sizes ({model.supported_sizes.length})</summary>
+                <div className="capabilities">
+                  {model.supported_sizes.map(size => <span key={size}>{size}</span>)}
+                </div>
+              </details>
+            )}
           </article>
         ))}
       </div>
@@ -1152,14 +1160,30 @@ function SmartInput({ label, value, options, onChange }: { label: string; value:
   );
 }
 
-function ModelCapability({ model }: { model?: VideoModel }) {
+function durationRanges(durations: number[]) {
+  const sorted = [...new Set(durations)].sort((a, b) => a - b);
+  const labels: string[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const start = sorted[i];
+    if (start === -1) {
+      labels.push('Auto length');
+      continue;
+    }
+    while (sorted[i + 1] === sorted[i] + 1) i++;
+    labels.push(start === sorted[i] ? `${start}s` : `${start}–${sorted[i]}s`);
+  }
+  return labels;
+}
+
+function ModelCapability({ model, catalog = false }: { model?: VideoModel; catalog?: boolean }) {
   if (!model) return <div className="capabilities">Select a model to see capabilities.</div>;
   const chips = [
-    ...(model.supported_durations || []).map((duration) => duration === -1 ? 'Automatic length' : `${duration}s`),
+    ...(catalog ? durationRanges(model.supported_durations || [])
+      : (model.supported_durations || []).map(duration => duration === -1 ? 'Automatic length' : `${duration}s`)),
     ...(model.supported_resolutions || []),
-    ...(model.supported_sizes || []),
+    ...(catalog ? [] : model.supported_sizes || []),
     ...(model.supported_aspect_ratios || []),
-    ...(model.supported_frame_images || []),
+    ...(model.supported_frame_images || []).map(frame => catalog ? frame.replaceAll('_', ' ') : frame),
     model.referenceLimit ? 'references' : '',
     model.canExtend ? 'extend' : '',
     model.generate_audio ? 'audio' : '',
@@ -1168,7 +1192,7 @@ function ModelCapability({ model }: { model?: VideoModel }) {
 
   return (
     <div className="capabilities">
-      {chips.length > 0 ? chips.map((chip) => <span key={chip}>{chip}</span>) : <span>dynamic metadata</span>}
+      {chips.length > 0 ? chips.map((chip) => <span key={chip}>{chip}</span>) : <span>{catalog ? 'Dynamic' : 'dynamic metadata'}</span>}
     </div>
   );
 }

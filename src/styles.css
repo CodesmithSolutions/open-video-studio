@@ -816,6 +816,12 @@ textarea {
   background: #080808;
 }
 
+@media (min-width: 681px) {
+  .search + select {
+    width: 210px;
+  }
+}
+
 .search input {
   border: 0;
   padding: 0;
@@ -824,19 +830,57 @@ textarea {
 
 .model-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
   gap: 12px;
 }
 
 .model-card {
   display: grid;
-  gap: 12px;
+  grid-row: span 4;
+  grid-template-rows: subgrid;
+  align-items: start;
+  row-gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 16px;
 }
 
 .model-card code {
   color: #d0d0d0;
   overflow-wrap: anywhere;
+}
+
+.model-card .capabilities {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+  grid-auto-rows: 28px;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.model-card .capabilities span {
+  display: grid;
+  place-items: center;
+  padding: 0 3px;
+  text-align: center;
+}
+
+.model-sizes {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+  font-size: 13px;
+}
+
+.model-sizes summary {
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.model-sizes summary:hover {
+  color: var(--text);
 }
 
 .gallery-grid {

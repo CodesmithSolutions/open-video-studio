@@ -102,3 +102,66 @@ test('provider units and unknown limits are respected', () => {
   assert.throws(() => submit('alibaba/wan-3.0', 'a'.repeat(20001)), { status: 400 });
   submit('other', 'a'.repeat(35000));
 });
+
+test('supported jobs save the exact submitted seed and restore it on replay', () => {
+  const seeded = { ...model, seed: true };
+  for (const value of [undefined, '', '0', '123456', 2147483647]) {
+    const { payload, request } = prepareJob({ ...base, seed: value }, seeded, store);
+    assert.ok(Number.isInteger(payload.seed) && payload.seed >= 0 && payload.seed <= 2147483647);
+    if (value != null && value !== '') assert.equal(payload.seed, Number(value));
+    assert.equal(request.seed, payload.seed);
+    assert.equal(prepareJob({ ...payload, mode: 'text' }, seeded, store).request.seed, request.seed);
+  }
+  for (const seed of ['-1', '12.5', 'abc', '2147483648']) {
+    assert.throws(() => prepareJob({ ...base, seed }, seeded, store), { status: 400 });
+  }
+});
+
+test('only extra unlocked batch takes rotate seeds and unsupported models omit seeds', () => {
+  const { batchTake } = require('./videoPayload');
+  const item = prepareJob({ ...base, seed: '0' }, { ...model, seed: true }, store);
+  assert.equal(batchTake(item, 0, false).request.seed, 0);
+  assert.equal(batchTake(item, 1, true).request.seed, 0);
+  const next = batchTake(item, 1, false);
+  assert.notEqual(next.request.seed, 0);
+  assert.equal(next.payload.seed, next.request.seed);
+  assert.equal(item.payload.seed, 0);
+  const unsupported = batchTake(prepare({ ...base, seed: '12' }), 1, false);
+  assert.ok(!('seed' in unsupported.request) && !('seed' in unsupported.payload));
+});
+
+const voiceModel = { ...model, input_modalities: ['image', 'audio'] };
+const voice = { url: 'https://example.org/clip.wav?signature=ab%2Fcd&dl=0', purpose: 'Character voice', character: 'Ada', imageId: 'a', seconds: 5 };
+const voiceJob = { ...refs, audioReferences: [voice, { ...voice, purpose: 'Ambience', imageId: undefined, character: '' }] };
+
+test('number audio separately, preserve URLs, and regenerate guidance once on reuse', () => {
+  const { request, payload } = prepareJob(voiceJob, voiceModel, store);
+  assert.deepEqual(request.input_references.slice(2), [voice, voice].map(({ url }) => ({ type: 'audio_url', audio_url: { url } })));
+  assert.match(request.prompt, /@Audio1.*Ada @Image2/);
+  assert.match(request.prompt, /@Audio2.*ambience/);
+  assert.equal(request.generate_audio, true);
+  assert.equal(request.audioReferences, undefined);
+  assert.equal(payload.prompt, refs.prompt);
+  assert.equal(payload.audioReferences[0].url, voice.url);
+  assert.deepEqual(prepareJob({ ...payload, mode: 'references' }, voiceModel, store).request, request);
+  const swapped = prepareJob({ ...voiceJob, references: [...refs.references].reverse() }, voiceModel, store);
+  assert.match(swapped.request.prompt, /Ada @Image1/);
+});
+
+test('validate audio links, associations, model limits and final prompt before billing', () => {
+  const submit = (patch, m = voiceModel) => prepareJob({ ...voiceJob, ...patch, model: m.id }, m, store);
+  for (const patch of [
+    { url: 'file:///me.wav' }, { url: 'https://127.0.0.1/test' }, { url: 'http://example.org/a.wav' },
+    { url: 'https://user:pass@example.org/a.wav' }, { imageId: 'gone' }, { seconds: 1 },
+    { seconds: undefined }, { purpose: 'invalid' }
+  ]) assert.throws(() => submit({ audioReferences: [{ ...voice, ...patch }] }), { status: 400 });
+  assert.throws(() => submit({ audioReferences: Array(11).fill({ ...voice, seconds: 2 }) }), { status: 400 });
+  assert.throws(() => submit({ audioReferences: Array(10).fill(voice) }), { status: 400 });
+  assert.throws(() => submit({ prompt: 'x'.repeat(24999) }), { status: 400 });
+  assert.throws(() => submit({}, model), { status: 400 });
+  assert.throws(() => submit({ mode: 'text', references: [] }), { status: 400 });
+  const onlyAudio = { references: [], audioReferences: [{ ...voice, imageId: undefined }] };
+  assert.equal(submit(onlyAudio).request.input_references.length, 1);
+  assert.match(submit(onlyAudio, { ...voiceModel, id: 'bytedance/seedance-2.6' }).request.prompt, /@Audio 1/);
+  assert.throws(() => submit(onlyAudio, { ...voiceModel, id: 'bytedance/seedance-2.0' }), { status: 400 });
+});

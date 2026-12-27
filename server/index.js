@@ -19,7 +19,7 @@ const {
   nowIso
 } = require('./db');
 const openrouter = require('./openrouterClient');
-const { prepareJob, sceneCapabilities, extensionSource } = require('./videoPayload');
+const { prepareJob, sceneCapabilities, extensionSource, batchTake } = require('./videoPayload');
 
 const app = express();
 const port = Number(process.env.PORT || 4317);
@@ -235,7 +235,8 @@ app.post('/api/batches', async (req, res, next) => {
         aspectRatio: req.body.aspectRatio,
         size: req.body.size,
         generateAudio: req.body.generateAudio,
-        seed: req.body.seed
+        seed: req.body.seed,
+        seedLocked: Boolean(req.body.seedLocked)
       }
     });
 
@@ -244,7 +245,7 @@ app.post('/api/batches', async (req, res, next) => {
     for (const item of prepared) {
       for (let copy = 0; copy < videosPerModel; copy += 1) {
         batchIndex += 1;
-        const job = await submitJob(item, { batchId: batch.id, batchIndex });
+        const job = await submitJob(batchTake(item, copy, req.body.seedLocked), { batchId: batch.id, batchIndex });
         jobs.push(job);
       }
     }

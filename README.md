@@ -55,6 +55,20 @@ From **Jobs** or **Gallery**, choose **Continue Scene** on a completed clip. Ava
 
 **Create Next Scene** opens a draft. Review the settings and prompt before clicking **Generate Video**. Save clips locally while the remote videos are available.
 
+## Audio references
+
+In **Models**, filter by **Audio references** to find compatible HappyWan, Wan 3.0 and Seedance models. In **Generate → References**, choose **Add audio**, paste a direct HTTPS link to an MP3 or WAV file, and click **Check link**. Preview the audio and assign a purpose. For dialogue, enter a character name and optionally associate a reference image. Write the new dialogue in your prompt. Expand **Instructions added to your prompt** to check the model-specific numbering. Image and audio numbering are independent.
+
+The browser checks playback metadata and duration. A link that works only when signed in may still fail at the provider. The app passes links unchanged, including query parameters, and saves them in local job history. Treat signed links as sensitive and allow time for processing before they expire. Only use samples you have permission to share.
+
+**Use** restores the links. For a new scene choose **Use final frame as reference** and leave **Carry over audio references** selected. Check the links again before generating. Remove or replace expired links. The app enables audio output while audio references are active. Batch limits use the strictest selected model.
+
+## Video seeds
+
+For models that support seeds, **Generate** shows the number that will be sent. Type a new seed or use the refresh button to randomize it. **Lock** keeps the number for subsequent submissions, including every take in a batch. Without a lock, each model uses the displayed seed for its first take and fresh seeds for additional takes.
+
+**Jobs** and **Gallery** show the submitted seed. **Use** and **Continue Scene** restore it when available. **Reuse seed** loads the saved settings and locks the seed. Older jobs without a recorded seed start with a fresh one. Reusing a seed does not guarantee an identical video.
+
 ## Local Data
 
 Runtime data is stored under `.ovstudio/`:

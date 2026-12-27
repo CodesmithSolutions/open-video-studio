@@ -1,10 +1,11 @@
 import React from 'react';
+import type { AudioReference, AudioLimits } from '../shared/audioReferences.mjs';
 import { ArrowRight, Film, Upload, X } from 'lucide-react';
 
 export type Asset = { id: string; name: string };
 export type Reference = Asset & { role: string };
 export type SceneMode = 'image' | 'references' | 'extend';
-export type SceneOptions = { mode: SceneMode; keepSettings: boolean; keepReferences: boolean };
+export type SceneOptions = { mode: SceneMode; keepSettings: boolean; keepReferences: boolean; keepAudio: boolean };
 export type SceneJob = {
   id: string;
   model: string;
@@ -12,6 +13,7 @@ export type SceneJob = {
   extensionAvailable?: boolean;
   payload: {
     references?: Reference[];
+    audioReferences?: AudioReference[];
     frameImages?: { assetId: string; name: string; frameType: string }[];
     sourceJobId?: string;
   };
@@ -19,6 +21,7 @@ export type SceneJob = {
 export type SceneModel = {
   supported_frame_images?: string[];
   referenceLimit?: number;
+  audioLimits?: AudioLimits;
   canExtend?: boolean;
 };
 
@@ -50,7 +53,9 @@ export function ContinueScene({ job, model, onClose, onCreate }: {
   const dialog = React.useRef<HTMLDialogElement>(null);
   const modes = continuationModes(job, model);
   const guides = reusableImages(job);
-  const [mode, setMode] = React.useState<SceneMode>(guides.length && modes.includes('references') ? 'references' : modes[0]);
+  const hasAudio = !!job.payload.audioReferences?.length && !!model.audioLimits;
+  const [keepAudio, setKeepAudio] = React.useState(true);
+  const [mode, setMode] = React.useState<SceneMode>((guides.length || hasAudio) && modes.includes('references') ? 'references' : modes[0]);
   const [keepSettings, setKeepSettings] = React.useState(true);
   const [keepReferences, setKeepReferences] = React.useState(true);
   const [busy, setBusy] = React.useState(false);
@@ -63,7 +68,7 @@ export function ContinueScene({ job, model, onClose, onCreate }: {
   async function create() {
     setBusy(true);
     try {
-      await onCreate({ mode, keepSettings, keepReferences: mode === 'references' && keepReferences });
+      await onCreate({ mode, keepSettings, keepAudio: mode === 'references' && keepAudio && hasAudio, keepReferences: mode === 'references' && keepReferences });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not prepare the next scene.');
       setBusy(false);
@@ -98,6 +103,13 @@ export function ContinueScene({ job, model, onClose, onCreate }: {
             Carry over reference images ({guides.length})
           </label>
         )}
+        {hasAudio && mode === 'references' && (
+          <label className="toggle">
+            <input type="checkbox" checked={keepAudio} disabled={busy} onChange={e => setKeepAudio(e.target.checked)} />
+            Carry over audio references ({job.payload.audioReferences?.length})
+          </label>
+        )}
+        {hasAudio && mode !== 'references' && <p className="note">Choose “Use final frame as reference” to carry over audio.</p>}
         {error && <div className="error" role="alert">{error}</div>}
         <button className="primary submit" onClick={create} disabled={busy}>
           {busy ? 'Preparing scene…' : 'Create Next Scene'} <ArrowRight size={17} />
